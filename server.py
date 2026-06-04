@@ -41,6 +41,7 @@ from config import (
     AUTO_SUMMARIZE_INITIAL_DELAY_SECS,
     AUTO_SUMMARIZE_CATCHUP_MAX_HOURS,
     AUTO_SUMMARIZE_INTERVAL_HOURS,
+    AUTO_SUMMARIZE_PREWARM_NEXT,
     AUTO_SUMMARIZE_RUN_ON_START,
     AUTO_SUMMARIZE_SLOT_BUDGET_SECS,
     AUTO_SUMMARIZE_SLOT_FALLBACK_MIN_REMAINING_SECS,
@@ -597,6 +598,25 @@ def _wait_for_initial_auto_fetch(max_wait=None):
         _AUTO_FETCH_CYCLE_DONE.wait(min(remaining, 5.0))
 
 
+def _spawn_prewarm_next(next_chat, normalized_chunks, name_hints):
+    """D: warm the next group_chat's per-sender extract cache in the background
+    so its Haiku work overlaps the current chat's Sonnet wait. Best-effort."""
+    if not AUTO_SUMMARIZE_PREWARM_NEXT or not next_chat:
+        return
+    chat_id = next_chat["chat_id"]
+    chat_name = name_hints.get(chat_id) or chat_id
+    topic_ids = next_chat.get("topic_ids") or None
+    chunks_copy = list(normalized_chunks)
+
+    def _worker():
+        for since_iso, until_iso, _sd, _ss in chunks_copy:
+            ai.prewarm_per_sender_cache(chat_id, chat_name, since_iso, until_iso, topic_ids)
+
+    threading.Thread(
+        target=_worker, name=f"prewarm-{chat_id}", daemon=True
+    ).start()
+
+
 def _run_auto_summarize_cycle(chunks=None):
     """One cycle: summarize each whitelisted chat.
 
@@ -666,9 +686,14 @@ def _run_auto_summarize_cycle(chunks=None):
             "slot-aligned chunk(s), budget=%ds",
             len(summarize_chats), len(chunks), AUTO_SUMMARIZE_SLOT_BUDGET_SECS,
         )
-        for c in summarize_chats:
+        for idx_c, c in enumerate(summarize_chats):
             chat_id = c["chat_id"]
             chat_name = name_hints.get(chat_id) or chat_id
+            # D: while this chat runs (incl. its Sonnet first-token wait),
+            # warm the next chat's per-sender cache in the background.
+            if idx_c + 1 < len(summarize_chats):
+                _spawn_prewarm_next(
+                    summarize_chats[idx_c + 1], normalized_chunks, name_hints)
             for i, chunk in enumerate(normalized_chunks, 1):
                 chat_started_mono = _time.monotonic()
                 chat_started_wall = datetime.now()

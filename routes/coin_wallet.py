@@ -33,6 +33,28 @@ _holder_amount_value = wallet_aggregator.holder_amount_value
 _wallet_holding_status = wallet_aggregator.wallet_holding_status
 
 
+def _wallet_cost_basis(buys):
+    """Return (avg_cost_price, avg_cost_mc) for a wallet's BUY events.
+
+    - avg_cost_price: total USD spent / total tokens acquired = true average
+      cost per token, over buys that report a unit price.
+    - avg_cost_mc: USD-weighted average entry market cap (meme-native "進場成本",
+      readable and directly comparable to current MC).
+    Either is 0.0 when the underlying field isn't present on any buy.
+    """
+    priced = [e for e in buys if e.price_usd and e.usd_value]
+    cost_tokens = sum(e.usd_value / e.price_usd for e in priced)
+    cost_usd = sum(e.usd_value for e in priced)
+    avg_cost_price = (cost_usd / cost_tokens) if cost_tokens else 0.0
+
+    mc_buys = [e for e in buys if e.mc_usd and e.usd_value]
+    mc_weight = sum(e.usd_value for e in mc_buys)
+    avg_cost_mc = (
+        sum(e.mc_usd * e.usd_value for e in mc_buys) / mc_weight
+    ) if mc_weight else 0.0
+    return avg_cost_price, avg_cost_mc
+
+
 def _holder_event_payload(ev):
     return {
         "id": getattr(ev, "source_message_id", None),
@@ -127,6 +149,8 @@ def find_wallet_holders_for_ca(ca, days=180, limit=2500):
         buys = [e for e in evs if e.action == "BUY"]
         sells = [e for e in evs if e.action == "SELL"]
         latest_pnl = next((e for e in reversed(evs) if e.has_pnl), None)
+        # Cost basis for this wallet's position in this CA (from its buys).
+        avg_cost_price, avg_cost_mc = _wallet_cost_basis(buys)
         item = {
             "wallet_name": latest.wallet_name or first.wallet_name or wallet_key,
             "wallet_addr": latest.wallet_addr or first.wallet_addr or "",
@@ -147,6 +171,8 @@ def find_wallet_holders_for_ca(ca, days=180, limit=2500):
             "pnl_usd": latest_pnl.pnl_usd if latest_pnl else 0.0,
             "pnl_pct": latest_pnl.pnl_pct if latest_pnl else 0.0,
             "has_pnl": bool(latest_pnl),
+            "avg_cost_price": avg_cost_price,
+            "avg_cost_mc": avg_cost_mc,
             "events": [_holder_event_payload(e) for e in reversed(evs[-5:])],
         }
         buckets[status].append(item)

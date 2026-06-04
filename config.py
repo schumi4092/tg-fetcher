@@ -50,7 +50,7 @@ VOYAGE_API_KEY = os.getenv("VOYAGE_API_KEY", "")
 SESSION_NAME = str(BASE_DIR / "tg_web_session")
 DB_PATH = str(BASE_DIR / "tg_memory.db")
 HOST = "127.0.0.1"
-PORT = 5151
+PORT = int(os.getenv("PORT", "5151"))
 API_ACCESS_TOKEN = os.getenv("TG_FETCHER_API_TOKEN") or secrets.token_urlsafe(32)
 VOYAGE_MODEL = "voyage-multilingual-2"
 
@@ -209,6 +209,26 @@ AUTO_SUMMARIZE_COMPRESS_MIN_RATIO = float(
 AUTO_SUMMARIZE_COMPRESS_WORKERS = int(
     os.getenv("AUTO_SUMMARIZE_COMPRESS_WORKERS", "3"))
 
+# Model for post-summary hooks (event extraction + sentiment scoring). These
+# run on the already-distilled summary (≤300-token output) — small classify /
+# extract tasks Haiku handles well at 3-5x speed, freeing Sonnet quota and
+# removing two sequential Sonnet subprocess round-trips per chat. Set to
+# "sonnet" to revert if extraction quality regresses. Accepts: haiku|sonnet|opus.
+_posthook_model_alias = os.getenv("AUTO_SUMMARIZE_POSTHOOK_MODEL", "haiku").strip().lower()
+AUTO_SUMMARIZE_POSTHOOK_MODEL = {
+    "haiku": MODEL_HAIKU,
+    "sonnet": MODEL_SONNET,
+    "opus": MODEL_OPUS,
+}.get(_posthook_model_alias, MODEL_HAIKU)
+
+# Slot pipeline (D): during a chat's (often long) Sonnet first-token wait,
+# prewarm the NEXT group_chat's per-sender Haiku extraction in a background
+# thread so it lands in the shared extract cache before the sequential loop
+# reaches it — reclaiming otherwise-idle wall-clock. Never runs two Sonnet
+# summaries at once. Set 0 to disable.
+AUTO_SUMMARIZE_PREWARM_NEXT = os.getenv(
+    "AUTO_SUMMARIZE_PREWARM_NEXT", "1").strip().lower() in ("1", "true", "yes", "on")
+
 # Per-sender pre-summarize for group_chat: when one author dumps more than this
 # many chars of raw text in a slot (alpha-caller dominance — Altcoinist /
 # big-poster pattern), run a Haiku structured-extraction pass on just their
@@ -250,6 +270,28 @@ AUTO_SUMMARIZE_WALLET_TRANSFER_ALERT_USD = float(
 # busy 12h window can produce 100+ alerts; sort by USD desc and trim.
 AUTO_SUMMARIZE_WALLET_MAX_TRANSFER_ALERTS = int(
     os.getenv("AUTO_SUMMARIZE_WALLET_MAX_TRANSFER_ALERTS", "30"))
+
+# CURRENT_HOLDINGS sizing — the authoritative "who still holds what" view.
+# It is value-ranked (holding count, then buy+sell USD) and now fits a char
+# budget so it can never be bisected by the WALLET_HARD_CAP tail cut. Wallets
+# beyond the budget are reported as OMITTED_HOLDING_WALLETS with an honest
+# count rather than silently chopped. MAX_HOLDING_WALLETS is the hard ceiling;
+# the char budget usually binds first on dense Ray days. Tokens-per-wallet was
+# 8 — trimmed to 6 so more wallets fit per budget char without losing the
+# top positions.
+AUTO_SUMMARIZE_WALLET_MAX_HOLDING_WALLETS = int(
+    os.getenv("AUTO_SUMMARIZE_WALLET_MAX_HOLDING_WALLETS", "40"))
+AUTO_SUMMARIZE_WALLET_MAX_TOKENS_PER_HOLDING_WALLET = int(
+    os.getenv("AUTO_SUMMARIZE_WALLET_MAX_TOKENS_PER_HOLDING_WALLET", "6"))
+# Char budget reserved for CURRENT_HOLDINGS inside the WALLET_HARD_CAP. 0.65 of
+# the cap leaves room for the cross-window holdings context + CORE_CANDIDATES
+# ahead of it and a few per-token detail blocks after it. Set 0 to disable the
+# budget (falls back to MAX_HOLDING_WALLETS only).
+AUTO_SUMMARIZE_WALLET_HOLDINGS_CHAR_BUDGET = int(
+    os.getenv(
+        "AUTO_SUMMARIZE_WALLET_HOLDINGS_CHAR_BUDGET",
+        str(int(AUTO_SUMMARIZE_WALLET_HARD_CAP * 0.65)),
+    ))
 
 # ---------------------------------------------------------------------------
 # Wallet holdings context (cross-window + on-chain reconcile).

@@ -537,12 +537,20 @@ def render_current_holdings(
     events: list[WalletEvent],
     max_wallets: int = 24,
     max_tokens_per_wallet: int = 8,
+    char_budget: int | None = None,
 ) -> list[str]:
     """Wallet-centric CURRENT_HOLDINGS block: per active wallet, the tokens it
     currently holds (and which it exited) with a deterministic status tag.
 
     This is the authoritative "who still holds what" view — it disambiguates
     net≈0 round-trips (sold-then-rebought vs flat) that the flow rollup cannot.
+
+    Wallets are emitted in value-rank order (holding count, then buy+sell USD).
+    When `char_budget` is set, wallets are added until the budget would be
+    exceeded (at least one is always shown); the remainder is reported as
+    OMITTED_HOLDING_WALLETS with an honest count. This keeps the block
+    self-limiting so the downstream WALLET_HARD_CAP cut never bisects it
+    mid-row.
     """
     records = derive_holdings(events)
     if not records:
@@ -557,34 +565,54 @@ def render_current_holdings(
         return holding, sum(r.buy_usd + r.sell_usd for r in items)
 
     ranked = sorted(by_wallet.values(), key=wallet_rank, reverse=True)
-    shown = ranked[:max_wallets]
-    hidden_wallets = len(ranked) - len(shown)
 
     total_holding = sum(1 for r in records if r.status == HOLDING)
     total_exited = sum(1 for r in records if r.status == EXITED)
 
-    out = ["## CURRENT_HOLDINGS (本窗口活躍錢包 × token 的最終持倉狀態，已去重)"]
-    out.append(
+    header = [
+        "## CURRENT_HOLDINGS (本窗口活躍錢包 × token 的最終持倉狀態，已去重)",
         "依各 (wallet, token) 最後一筆事件的 Holds 快照判定；這是「目前是否還持有」"
-        "的權威來源，請優先採用,不要再用 buy/sell 流水自行推算淨倉。"
-    )
-    out.append(
+        "的權威來源，請優先採用,不要再用 buy/sell 流水自行推算淨倉。",
         f"SUMMARY active_wallets={len(by_wallet)} positions={len(records)} "
-        f"holding={total_holding} exited={total_exited}"
-    )
-    for items in shown:
+        f"holding={total_holding} exited={total_exited}",
+    ]
+
+    def _wallet_block(items: list[HoldingRecord]) -> list[str]:
         items.sort(key=lambda r: (r.status != HOLDING, -(r.buy_usd + r.sell_usd)))
         head = items[0]
         holding_n = sum(1 for r in items if r.status == HOLDING)
         addr = _addr_short(head.wallet_addr) if head.wallet_addr else "?"
-        out.append(
+        lines = [
             f"- {head.wallet_name or '?'} ({addr}) [{head.chain}] "
             f"holding={holding_n}/{len(items)}"
-        )
+        ]
         for r in items[:max_tokens_per_wallet]:
-            out.append(f"    · {_holding_token_line(r)}")
+            lines.append(f"    · {_holding_token_line(r)}")
         if len(items) > max_tokens_per_wallet:
-            out.append(f"    · …(其餘 {len(items) - max_tokens_per_wallet} 顆略)")
+            lines.append(f"    · …(其餘 {len(items) - max_tokens_per_wallet} 顆略)")
+        return lines
+
+    body: list[str] = []
+    used = sum(len(l) + 1 for l in header)
+    shown_count = 0
+    for items in ranked:
+        if shown_count >= max_wallets:
+            break
+        block = _wallet_block(items)
+        block_chars = sum(len(l) + 1 for l in block)
+        if (
+            char_budget is not None
+            and shown_count > 0
+            and used + block_chars > char_budget
+        ):
+            break
+        body.extend(block)
+        used += block_chars
+        shown_count += 1
+
+    hidden_wallets = len(ranked) - shown_count
+
+    out = header + body
     if hidden_wallets > 0:
         out.append(f"OMITTED_HOLDING_WALLETS lower_priority={hidden_wallets}")
     out.append("")
@@ -649,6 +677,7 @@ def aggregate_token_flows(
     max_transfer_alerts: int = 30,
     max_holding_wallets: int = 24,
     max_tokens_per_holding_wallet: int = 8,
+    holding_char_budget: int | None = None,
 ) -> str:
     """Render a compact token-centric rollup for the final wallet_log LLM pass.
 
@@ -771,6 +800,7 @@ def aggregate_token_flows(
         events,
         max_wallets=max_holding_wallets,
         max_tokens_per_wallet=max_tokens_per_holding_wallet,
+        char_budget=holding_char_budget,
     ))
 
     for _score, (_ca_key, chain), evs, buys, sells, buy_total, sell_total in shown:

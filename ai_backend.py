@@ -399,6 +399,15 @@ def _cli_stream(prompt, system, model, max_tokens):
     stdin_thread = threading.Thread(target=_write_stdin, daemon=True)
     stdin_thread.start()
 
+    # Hand our subprocess handle to with_watchdog() so it can kill us directly
+    # on idle timeout. Closing a generator that is blocked on proc.stdout in
+    # the producer thread raises "generator already executing" and never
+    # delivers GeneratorExit, so the watchdog's source.close() can't reach the
+    # proc.kill() below — proc.kill() from the consumer thread is the only
+    # reliable way to stop a silently-hung CLI subprocess (otherwise it is
+    # orphaned and keeps consuming the shared subscription quota).
+    yield {"type": "_proc", "proc": proc}
+
     # Intercept `done` so we can gate it on the process's exit code.
     last_done = None
     saw_error = False
@@ -533,6 +542,9 @@ def with_watchdog(source, idle_timeout=90, heartbeat_every=10):
     """
     q = queue.Queue()
     sentinel = object()
+    # _cli_stream hands us its subprocess handle via a private "_proc" event so
+    # we can kill it directly on timeout (see the kill path below).
+    proc_holder = {"proc": None}
 
     def producer():
         try:
@@ -557,10 +569,25 @@ def with_watchdog(source, idle_timeout=90, heartbeat_every=10):
             now = time.time()
             idle = now - last_token
             if idle >= idle_timeout:
-                # Try to close the source — for _cli_stream this triggers
-                # GeneratorExit → proc.kill(); for _api_stream it exits the
-                # SDK stream context. The producer thread will then drain.
-                killed = _kill_generator_subprocess(source)
+                # Kill the CLI subprocess directly. source.close() can't be used
+                # to deliver GeneratorExit here because the producer thread is
+                # blocked inside the generator (proc.stdout.readline), so closing
+                # it raises "generator already executing". proc.kill() is
+                # thread-safe and unblocks the producer's readline, letting it
+                # drain and exit cleanly instead of orphaning the subprocess.
+                proc = proc_holder["proc"]
+                killed = False
+                if proc is not None:
+                    try:
+                        if proc.poll() is None:
+                            proc.kill()
+                            killed = True
+                    except Exception:
+                        pass
+                # Fallback for non-CLI sources (e.g. _api_stream) that don't
+                # expose a proc handle: walk generator frames and close().
+                if not killed:
+                    killed = _kill_generator_subprocess(source)
                 try:
                     source.close()
                 except Exception:
@@ -586,7 +613,13 @@ def with_watchdog(source, idle_timeout=90, heartbeat_every=10):
         if evt is sentinel:
             return
 
-        if evt.get("type") == "token":
+        etype = evt.get("type")
+        if etype == "_proc":
+            # Private handshake from _cli_stream — capture the handle so the
+            # timeout path can kill it; never forward this to consumers.
+            proc_holder["proc"] = evt.get("proc")
+            continue
+        if etype == "token":
             last_token = time.time()
 
         yield evt

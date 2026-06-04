@@ -103,6 +103,84 @@ def test_render_current_holdings_section_present():
     assert "holding=1" in out  # one active wallet still holding
 
 
+def _buy_w(ts, i, sym, usd, holds, ca):
+    """A BUY from a distinct wallet `whale{i}` holding token `sym`."""
+    addr = f"0x{i:040x}"
+    return _msg(ts, f"""🆕🟢 [BUY {sym}](https://etherscan.io/tx/0x{ts}) (ETHEREUM)
+[**whale{i}**](https://etherscan.io/address/{addr}) swapped **1.0** (${usd}) [**ETH**] for **1.0** (${usd}) [**{sym}**]
+✊Holds: {holds}
+🔗 **#{sym}** | **MC**: $10M
+`{ca}`""")
+
+
+def _many_wallet_events(n):
+    msgs = [
+        _buy_w(100 + i, i, f"TKN{i}", "5,000", "1.2M (3.45%)", f"0x{i + 100:040x}")
+        for i in range(1, n + 1)
+    ]
+    events, _ = wa._parse_messages(msgs)
+    return events
+
+
+def test_render_current_holdings_respects_char_budget():
+    """A tight char budget shows fewer value-ranked wallets and reports the
+    rest as OMITTED — never silently dropping or bisecting a row."""
+    events = _many_wallet_events(12)
+
+    full = wa.render_current_holdings(events, max_wallets=40, char_budget=None)
+    budgeted = wa.render_current_holdings(events, max_wallets=40, char_budget=700)
+
+    full_shown = sum(1 for l in full if l.startswith("- "))
+    bud_shown = sum(1 for l in budgeted if l.startswith("- "))
+
+    assert full_shown == 12                 # no budget → all wallets
+    assert 1 <= bud_shown < 12              # budget binds, ≥1 always shown
+    omit = [l for l in budgeted if l.startswith("OMITTED_HOLDING_WALLETS")]
+    assert omit and f"lower_priority={12 - bud_shown}" in omit[0]
+    # Wallet rows stay within budget; only the short footer can spill over.
+    assert len("\n".join(budgeted)) <= 700 + 200
+
+
+def test_render_current_holdings_no_budget_backward_compat():
+    """char_budget=None preserves the old max_wallets-only behavior."""
+    events = _many_wallet_events(10)
+    out = wa.render_current_holdings(events, max_wallets=4, char_budget=None)
+    shown = sum(1 for l in out if l.startswith("- "))
+    assert shown == 4
+    assert any("OMITTED_HOLDING_WALLETS lower_priority=6" in l for l in out)
+
+
+def test_truncate_wallet_rollup_protects_current_holdings():
+    """Section-aware hard cap keeps CURRENT_HOLDINGS intact and drops the
+    low-value per-token detail tail, highest-priority tokens first."""
+    import ai
+
+    head = (
+        "WALLET_TOKEN_FLOW_ROLLUP hours=8\n\n"
+        "## CORE_CANDIDATES\n- $AAA score=9\n\n"
+        "## CURRENT_HOLDINGS (本窗口活躍錢包)\n"
+        "SUMMARY active_wallets=20 holding=15\n"
+        "- whale1 (0x..1) [ETH] holding=2/2\n"
+        "    · $AAA [新進/加倉] holds=1M\n"
+    )
+    tail = "".join(
+        f"\n## TOKEN $T{i} [ETH]\nFLOW buy=$5K\n" + ("x" * 400) + "\n"
+        for i in range(6)
+    )
+    msg = head + tail
+    cap = len(head) + 1000
+
+    kept, note = ai._truncate_wallet_rollup(msg, cap)
+
+    assert kept.startswith("WALLET_TOKEN_FLOW_ROLLUP")
+    assert "## CURRENT_HOLDINGS" in kept
+    assert "SUMMARY active_wallets=20" in kept   # holdings row not bisected
+    assert "## TOKEN $T0" in kept                # top-priority detail survives
+    assert "## TOKEN $T5" not in kept            # low-value tail dropped
+    assert "省略" in note
+    assert len(kept) <= cap
+
+
 def test_no_holdings_section_when_no_buy_sell():
     # APPROVE-only message produces no BUY/SELL events → no holdings section.
     approve = _msg(100, """🆗 [APPROVE PEPE](https://etherscan.io/tx/0x1) (ETHEREUM)

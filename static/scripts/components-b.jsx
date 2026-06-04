@@ -591,6 +591,16 @@ function fmtHolderUsd(v) {
   return `${sign}$${Math.round(a).toLocaleString()}`;
 }
 
+// Per-token price — unlike fmtHolderUsd, keeps sub-cent precision so meme
+// entry prices (e.g. $0.0000214) don't round to $0.
+function fmtTokenPrice(v) {
+  const n = Number(v || 0);
+  if (!Number.isFinite(n) || n <= 0) return "";
+  if (n >= 1) return `$${n.toFixed(2)}`;
+  if (n >= 0.01) return `$${n.toFixed(4)}`;
+  return `$${n.toPrecision(3)}`;
+}
+
 function shortAddr(addr) {
   const s = String(addr || "").trim();
   if (!s) return "no address";
@@ -670,11 +680,17 @@ function HolderRows({ title, rows, tone, onOpenDay }) {
             <span className={holderMetricTone(w.net_flow_usd)}>net <strong>{fmtHolderUsd(w.net_flow_usd)}</strong></span>
           </div>
 
-          {(w.holds_amount || w.holds_pct || w.sold_pct || w.has_pnl) && (
+          {(w.holds_amount || w.holds_pct || w.sold_pct || w.has_pnl || w.avg_cost_mc || w.avg_cost_price) && (
             <div className="holder-tags">
               {w.holds_amount && (
                 <span>holds <strong>{w.holds_amount}</strong>{w.holds_pct ? ` · ${fmtPct(w.holds_pct, 2)}` : ""}</span>
               )}
+              {(w.avg_cost_mc || w.avg_cost_price) ? (
+                <span title="買入均價 / 進場均市值(USD 加權)">
+                  成本 <strong>{w.avg_cost_mc ? `${fmtHolderUsd(w.avg_cost_mc)} MC` : fmtTokenPrice(w.avg_cost_price)}</strong>
+                  {w.avg_cost_mc && w.avg_cost_price ? ` · ${fmtTokenPrice(w.avg_cost_price)}` : ""}
+                </span>
+              ) : null}
               {w.sold_pct ? <span>sold <strong>{fmtPct(w.sold_pct)}</strong></span> : null}
               {w.has_pnl ? (
                 <span className={holderMetricTone(w.pnl_usd)}>

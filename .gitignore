@@ -4,6 +4,7 @@
 tg_memory.db
 tg_memory.db-*
 tg_fetcher.server.lock
+tg_fetcher.stop
 __pycache__/
 *.pyc
 .pytest_cache/

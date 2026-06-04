@@ -1,7 +1,9 @@
 """Claude summarization pipeline, sentiment, memory Q&A, post-summarize fanout."""
 
 import atexit
+import hashlib
 import json
+import os
 import re
 import threading
 import time as _time
@@ -25,12 +27,16 @@ from config import (
     AUTO_SUMMARIZE_PER_SENDER_CHUNK_CHARS,
     AUTO_SUMMARIZE_PER_SENDER_MAX_OUTPUT_CHARS,
     AUTO_SUMMARIZE_PER_SENDER_TRIGGER_CHARS,
+    AUTO_SUMMARIZE_POSTHOOK_MODEL,
     AUTO_SUMMARIZE_WALLET_FALLBACK_CHARS,
     AUTO_SUMMARIZE_WALLET_HARD_CAP,
+    AUTO_SUMMARIZE_WALLET_HOLDINGS_CHAR_BUDGET,
     AUTO_SUMMARIZE_WALLET_AUTO_MAX_TOKENS,
     AUTO_SUMMARIZE_WALLET_IDLE_TIMEOUT_SECS,
     AUTO_SUMMARIZE_WALLET_LLM_PROMPT_CAP,
+    AUTO_SUMMARIZE_WALLET_MAX_HOLDING_WALLETS,
     AUTO_SUMMARIZE_WALLET_MAX_TOKEN_ITEMS,
+    AUTO_SUMMARIZE_WALLET_MAX_TOKENS_PER_HOLDING_WALLET,
     AUTO_SUMMARIZE_WALLET_MAX_TRANSFER_ALERTS,
     AUTO_SUMMARIZE_WALLET_MAX_UNPARSED_ITEMS,
     AUTO_SUMMARIZE_WALLET_MAX_WALLETS_PER_TOKEN,
@@ -2306,9 +2312,56 @@ def _compress_chunks_parallel(chunks, chat_name, max_workers=None, compress_syst
     yield {"done": total, "total": total, "results": results}
 
 
+# Cross-group / cross-retry cache for per-sender structured extracts. A whale
+# (e.g. Rick) cross-posts the same 100k+ chars into several groups in one slot;
+# without this each group re-runs the full 8-16 chunk Haiku extraction on
+# identical text. Keyed by (model, sha256(sender_text)) so identical content
+# reuses the result regardless of which group surfaced it. Bounded FIFO to cap
+# memory; thread-safe because the D prewarm thread populates it concurrently.
+_PER_SENDER_CACHE_MAX = int(os.getenv("AUTO_SUMMARIZE_PER_SENDER_CACHE_SIZE", "256"))
+_per_sender_cache = {}
+_per_sender_cache_lock = threading.Lock()
+
+
+def _per_sender_cache_key(sender_text):
+    digest = hashlib.sha256(sender_text.encode("utf-8", "replace")).hexdigest()
+    return f"{AUTO_SUMMARIZE_COMPRESS_MODEL}\x00{digest}"
+
+
 def _per_sender_extract_one(sender_label, sender_text, chat_name):
     """Run Haiku structured extraction on one whale's concatenated messages.
-    Returns the structured text (possibly empty on failure)."""
+    Returns the structured text (possibly empty on failure).
+
+    Results are cached by content hash so the same text (cross-posted to
+    multiple groups, or re-run on retry) is extracted only once."""
+    if not sender_text:
+        return ""
+    cache_key = _per_sender_cache_key(sender_text)
+    with _per_sender_cache_lock:
+        cached = _per_sender_cache.get(cache_key)
+    if cached is not None:
+        logger.info(
+            "auto-summarize: per-sender 抽取 [%s] 命中快取(%d 字),略過 Haiku 重抽",
+            sender_label, len(sender_text),
+        )
+        return cached
+
+    result = _per_sender_extract_compute(sender_label, sender_text, chat_name)
+
+    # Only cache non-empty results — an empty extract means failure, and we
+    # want the next attempt to retry rather than serve the failure forever.
+    if result:
+        with _per_sender_cache_lock:
+            if cache_key not in _per_sender_cache:
+                if len(_per_sender_cache) >= _PER_SENDER_CACHE_MAX:
+                    # FIFO eviction: drop the oldest inserted key.
+                    _per_sender_cache.pop(next(iter(_per_sender_cache)), None)
+                _per_sender_cache[cache_key] = result
+    return result
+
+
+def _per_sender_extract_compute(sender_label, sender_text, chat_name):
+    """Uncached structured extraction — chunk + parallel Haiku."""
     chunk_chars = max(4000, AUTO_SUMMARIZE_PER_SENDER_CHUNK_CHARS)
     chunks = []
     for start in range(0, len(sender_text), chunk_chars):
@@ -2475,31 +2528,49 @@ def compress_chunks_parallel(chunks, chat_name, max_workers=None, compress_syste
 # Sentiment / diff / extraction
 # ---------------------------------------------------------------------------
 
+def _normalize_sentiment_json(text):
+    """Parse a sentiment JSON object → clamped dict (or None if empty).
+    Raises on malformed JSON; callers wrap in try/except."""
+    text = (text or "").strip()
+    if not text:
+        return None
+    # 有時模型會在 JSON 前後加字，抓第一個 { ... }
+    start, end = text.find("{"), text.rfind("}")
+    if start >= 0 and end > start:
+        text = text[start:end + 1]
+    result = json.loads(text)
+    score = max(1, min(10, float(result.get("score", 5))))
+    label = result.get("label", "中性")
+    out = {"score": score, "label": label}
+    for key in ("chain_flow", "meta_shift", "risk_flag"):
+        val = result.get(key)
+        if isinstance(val, str) and val.strip() and val.strip().lower() not in ("unknown", "null", "none"):
+            out[key] = val.strip()
+    return out
+
+
+def _parse_events_json(text):
+    """Parse an events JSON array → list (empty if blank).
+    Raises on malformed JSON; callers wrap in try/except."""
+    text = (text or "").strip()
+    if not text:
+        return []
+    start, end = text.find("["), text.rfind("]")
+    if start >= 0 and end > start:
+        text = text[start:end + 1]
+    return json.loads(text)
+
+
 def ai_extract_sentiment(summary, chat_name):
     if not ai_available():
         return None
     try:
         text, usage = ai_call(
             f"群組「{chat_name}」的摘要：\n{summary[:3000]}",
-            SYS_SENTIMENT, MODEL_SONNET, max_tokens=200,
+            SYS_SENTIMENT, AUTO_SUMMARIZE_POSTHOOK_MODEL, max_tokens=200,
         )
-        _log_cost("情緒分析", usage, MODEL_SONNET)
-        text = (text or "").strip()
-        if not text:
-            return None
-        # 有時模型會在 JSON 前後加字，抓第一個 { ... }
-        start, end = text.find("{"), text.rfind("}")
-        if start >= 0 and end > start:
-            text = text[start:end + 1]
-        result = json.loads(text)
-        score = max(1, min(10, float(result.get("score", 5))))
-        label = result.get("label", "中性")
-        out = {"score": score, "label": label}
-        for key in ("chain_flow", "meta_shift", "risk_flag"):
-            val = result.get(key)
-            if isinstance(val, str) and val.strip() and val.strip().lower() not in ("unknown", "null", "none"):
-                out[key] = val.strip()
-        return out
+        _log_cost("情緒分析", usage, AUTO_SUMMARIZE_POSTHOOK_MODEL)
+        return _normalize_sentiment_json(text)
     except Exception as e:
         logger.warning("情緒分析失敗: %s", e)
         return None
@@ -2564,18 +2635,64 @@ def ai_extract_events(summary, chat_name):
 {summary}
 
 JSON 格式：[{{"title":"15字內","description":"簡述","importance":"high/normal/low","tags":"標籤"}}]"""
-        text, usage = ai_call(prompt, SYS_EXTRACT, MODEL_SONNET, max_tokens=300)
-        _log_cost("事件提取", usage, MODEL_SONNET)
-        text = (text or "").strip()
-        if not text:
-            return []
-        start, end = text.find("["), text.rfind("]")
-        if start >= 0 and end > start:
-            text = text[start:end + 1]
-        return json.loads(text)
+        text, usage = ai_call(prompt, SYS_EXTRACT, AUTO_SUMMARIZE_POSTHOOK_MODEL, max_tokens=300)
+        _log_cost("事件提取", usage, AUTO_SUMMARIZE_POSTHOOK_MODEL)
+        return _parse_events_json(text)
     except Exception as e:
         logger.warning("事件提取失敗: %s", e)
         return []
+
+
+# Combined event-extraction + sentiment in ONE model call. Both run on the same
+# already-distilled summary and emit tiny JSON, so folding them into a single
+# prompt removes one of the two sequential subprocess round-trips per chat.
+# Returns (events_list, sentiment_dict_or_None, ok) — ok=False signals the
+# caller to fall back to the two separate calls.
+SYS_EVENTS_SENTIMENT = (
+    SYS_EXTRACT
+    + "\n\n=====\n\n"
+    + SYS_SENTIMENT
+    + "\n\n=====\n\n"
+    + "最後只輸出一個 JSON 物件,同時包含上面兩項工作的結果,格式:\n"
+    + '{"events":[{"title":"15字內","description":"簡述",'
+    + '"importance":"high/normal/low","tags":"標籤"}],'
+    + '"sentiment":{"score":1-10,"label":"...","chain_flow":"...",'
+    + '"meta_shift":"...","risk_flag":"..."}}\n'
+    + "events 沒有可追蹤事件時給空陣列;不要輸出 JSON 以外的任何文字。"
+)
+
+
+def ai_extract_events_and_sentiment(summary, chat_name):
+    if not ai_available():
+        return [], None, False
+    try:
+        prompt = f"群組「{chat_name}」的總結：\n{summary[:3000]}"
+        text, usage = ai_call(
+            prompt, SYS_EVENTS_SENTIMENT,
+            AUTO_SUMMARIZE_POSTHOOK_MODEL, max_tokens=500,
+        )
+        _log_cost("事件+情緒(合併)", usage, AUTO_SUMMARIZE_POSTHOOK_MODEL)
+        text = (text or "").strip()
+        if not text:
+            return [], None, False
+        start, end = text.find("{"), text.rfind("}")
+        if start >= 0 and end > start:
+            text = text[start:end + 1]
+        obj = json.loads(text)
+        events = obj.get("events") or []
+        if not isinstance(events, list):
+            events = []
+        sentiment = None
+        sent_obj = obj.get("sentiment")
+        if isinstance(sent_obj, dict):
+            try:
+                sentiment = _normalize_sentiment_json(json.dumps(sent_obj))
+            except Exception:
+                sentiment = None
+        return events, sentiment, True
+    except Exception as e:
+        logger.warning("事件+情緒合併抽取失敗,回退分開呼叫: %s", e)
+        return [], None, False
 
 
 def ai_daily_digest(date_str):
@@ -2772,21 +2889,46 @@ def _run_auto_summary_post_hooks(summary_id, summary_text, profile_name, profile
 
     post_hooks = set(profile.get("post_hooks", ("events", "sentiment", "embedding")))
 
-    if "events" in post_hooks:
-        try:
-            events = ai_extract_events(summary_text, chat_name)
-            replace_summary_events(summary_id, summary_date, chat_name, events)
-        except Exception:
-            logger.exception("auto-summarize: event extraction failed (summary=%s)",
-                             summary_id)
+    # When both event extraction and sentiment are wanted, fold them into one
+    # model call (they read the same summary). Embedding still fires separately
+    # (it is a Voyage call, not Claude). Falls back to the two separate calls if
+    # the combined extract fails to parse.
+    combined_done = False
+    if "events" in post_hooks and "sentiment" in post_hooks:
+        events, sentiment, ok = ai_extract_events_and_sentiment(summary_text, chat_name)
+        if ok:
+            combined_done = True
+            try:
+                replace_summary_events(summary_id, summary_date, chat_name, events)
+            except Exception:
+                logger.exception("auto-summarize: event persist failed (summary=%s)",
+                                 summary_id)
+            if sentiment:
+                _bg_executor.submit(save_sentiment, summary_id, chat_id, chat_name, sentiment)
+            if "embedding" in post_hooks:
+                try:
+                    post_summarize(summary_text, summary_id, chat_id, chat_name,
+                                   hooks=("embedding",))
+                except Exception:
+                    logger.exception("auto-summarize: embedding hook failed (summary=%s)",
+                                     summary_id)
 
-    downstream = tuple(h for h in ("sentiment", "embedding") if h in post_hooks)
-    if downstream:
-        try:
-            post_summarize(summary_text, summary_id, chat_id, chat_name, hooks=downstream)
-        except Exception:
-            logger.exception("auto-summarize: post hooks failed (summary=%s)",
-                             summary_id)
+    if not combined_done:
+        if "events" in post_hooks:
+            try:
+                events = ai_extract_events(summary_text, chat_name)
+                replace_summary_events(summary_id, summary_date, chat_name, events)
+            except Exception:
+                logger.exception("auto-summarize: event extraction failed (summary=%s)",
+                                 summary_id)
+
+        downstream = tuple(h for h in ("sentiment", "embedding") if h in post_hooks)
+        if downstream:
+            try:
+                post_summarize(summary_text, summary_id, chat_id, chat_name, hooks=downstream)
+            except Exception:
+                logger.exception("auto-summarize: post hooks failed (summary=%s)",
+                                 summary_id)
 
     json_cfg = profile.get("json_extract")
     if json_cfg:
@@ -2798,6 +2940,162 @@ def _run_auto_summary_post_hooks(summary_id, summary_text, profile_name, profile
         except Exception:
             logger.exception("auto-summarize: JSON extract submit failed (summary=%s)",
                              summary_id)
+
+
+def _fetch_summary_messages(conn, chat_id, since_iso, until_iso, topic_filter,
+                            summary_slot, existing_row_id=None):
+    """Build the [since, until) message list for a summary run.
+
+    Factored out of summarize_chat_auto so the D prewarm path produces a
+    byte-identical message set (and therefore identical per-sender text →
+    warm cache hits). Applies the same already-summarized dedup as the live
+    path: slot runs skip messages already linked to any 'auto' summary;
+    append runs skip rows already linked to this summary row.
+    """
+    sql = """
+        SELECT m.id AS message_row_id, m.msg_id, m.date, m.sender_name,
+               m.sender_username, m.sender_id, m.topic_id, m.text, m.media
+        FROM messages m
+        WHERE m.chat_id = ?
+          AND m.date >= ?
+    """
+    params = [chat_id, since_iso]
+    if topic_filter:
+        placeholders = ",".join("?" for _ in topic_filter)
+        sql += f" AND m.topic_id IN ({placeholders})"
+        params.extend(topic_filter)
+    if until_iso is not None:
+        sql += " AND m.date < ?"
+        params.append(until_iso)
+    if summary_slot:
+        sql += """
+            AND NOT EXISTS (
+                SELECT 1
+                FROM message_summary_links l
+                JOIN daily_summaries ds ON ds.id = l.summary_id
+                WHERE l.message_id = m.id
+                  AND ds.source = 'auto'
+            )
+        """
+    elif existing_row_id is not None:
+        sql += """
+            AND NOT EXISTS (
+                SELECT 1 FROM message_summary_links l
+                WHERE l.message_id = m.id AND l.summary_id = ?
+            )
+        """
+        params.append(existing_row_id)
+    sql += " ORDER BY m.date"
+    rows = conn.execute(sql, params).fetchall()
+    return [{
+        "id": r["msg_id"],
+        "date": r["date"],
+        "from": r["sender_name"],
+        "username": r["sender_username"],
+        "sender_id": r["sender_id"],
+        "topic_id": r["topic_id"],
+        "text": r["text"] or "",
+        "media": r["media"] or "",
+    } for r in rows]
+
+
+def prewarm_per_sender_cache(chat_id, chat_name, since_iso, until_iso, topic_ids=None):
+    """D (slot pipeline): warm the per-sender extract cache for an upcoming
+    group_chat so its Haiku extraction overlaps the *current* chat's Sonnet
+    first-token wait instead of running serially afterwards.
+
+    No-op for non-group_chat profiles or when AI is unavailable. Populates
+    `_per_sender_cache` as a side effect (result discarded). Best-effort —
+    never raises; a miss just means the live run extracts normally.
+    """
+    try:
+        if not ai_available():
+            return
+        chat_id = str(chat_id)
+        topic_filter = []
+        for t in topic_ids or []:
+            try:
+                topic_filter.append(int(t))
+            except (TypeError, ValueError):
+                pass
+        topic_filter = sorted(set(topic_filter))
+        with get_db_ctx() as conn:
+            prof = conn.execute(
+                "SELECT cc.prompt_profile FROM chat_category_map m "
+                "JOIN chat_categories cc ON cc.id = m.category_id WHERE m.chat_id = ?",
+                (chat_id,),
+            ).fetchone()
+            profile_name = (
+                prof["prompt_profile"]
+                if prof and prof["prompt_profile"] in PROFILES
+                else DEFAULT_PROFILE
+            )
+            # Per-sender extraction only feeds the group_chat rollup branch.
+            if profile_name != "group_chat":
+                return
+            messages = _fetch_summary_messages(
+                conn, chat_id, since_iso, until_iso, topic_filter,
+                summary_slot="_prewarm", existing_row_id=None,
+            )
+        if not messages:
+            return
+        # Side effect: populates _per_sender_cache for any whale over trigger.
+        per_sender_pre_summarize(messages, chat_name)
+    except Exception as e:
+        logger.warning("auto-summarize: per-sender prewarm 失敗 chat=%s: %s", chat_id, e)
+
+
+def _truncate_wallet_rollup(msg_text, cap):
+    """Section-aware hard cap for wallet rollups.
+
+    The blunt `msg_text[:cap]` cut bisects whatever section straddles the
+    boundary — on dense Ray days that is CURRENT_HOLDINGS, the authoritative
+    "who still holds what" view, leaving the model a half-row to guess from.
+
+    Instead, protect the high-value head (cross-window holdings context +
+    CORE_CANDIDATES + CURRENT_HOLDINGS) and trim the genuinely low-value tail —
+    the verbose per-token ## TOKEN detail blocks (TOP_BUY/SELL lists),
+    transfer alerts, PnL and unparsed sections — one whole section at a time,
+    keeping the highest-scored tokens first.
+
+    Returns (truncated_text, note). `note` is appended by the caller.
+    """
+    # The trimmable tail begins at the first verbose per-token block.
+    boundary = msg_text.find("\n## TOKEN ")
+    if boundary == -1:
+        # No per-token detail to drop — cut at a line boundary as a fallback.
+        cut = msg_text.rfind("\n", 0, cap)
+        cut = cut if cut > 0 else cap
+        return msg_text[:cut], f"已在行邊界截斷至約 {cut:,} 字"
+
+    head = msg_text[:boundary]
+    tail = msg_text[boundary:]  # starts with "\n## TOKEN ..."
+
+    if len(head) >= cap:
+        # Even the protected head exceeds the cap (huge holdings context).
+        # CURRENT_HOLDINGS is itself char-budgeted upstream, so this is rare.
+        cut = head.rfind("\n", 0, cap)
+        cut = cut if cut > 0 else cap
+        return head[:cut], f"持倉/前導區塊本身超過 {cap:,} 字上限,已於行邊界截斷"
+
+    # Keep whole trailing sections (split on "\n## ") until the next overflows.
+    starts = [m.start() for m in re.finditer(r"\n## ", tail)]
+    starts.append(len(tail))
+    kept = head
+    kept_sections = 0
+    dropped_sections = 0
+    for i in range(len(starts) - 1):
+        seg = tail[starts[i]:starts[i + 1]]
+        if len(kept) + len(seg) <= cap:
+            kept += seg
+            kept_sections += 1
+        else:
+            dropped_sections += 1
+    note = (
+        f"為避免 CLI buffer 卡住,已完整保留持倉視圖並保留前 {kept_sections} 個 "
+        f"TOKEN/明細區塊,省略後段 {dropped_sections} 個低訊號區塊"
+    )
+    return kept, note
 
 
 def summarize_chat_auto(chat_id, chat_name, hours=24, model=None,
@@ -2906,67 +3204,19 @@ def summarize_chat_auto(chat_id, chat_name, hours=24, model=None,
             profile_name = row["prompt_profile"]
         metrics["profile"] = profile_name
 
-        sql = """
-            SELECT m.id AS message_row_id, m.msg_id, m.date, m.sender_name,
-                   m.sender_username, m.sender_id, m.topic_id, m.text, m.media
-            FROM messages m
-            WHERE m.chat_id = ?
-              AND m.date >= ?
-        """
-        params = [chat_id, since_iso]
-        if topic_filter:
-            placeholders = ",".join("?" for _ in topic_filter)
-            sql += f" AND m.topic_id IN ({placeholders})"
-            params.extend(topic_filter)
-        if until_iso is not None:
-            sql += " AND m.date < ?"
-            params.append(until_iso)
-        if summary_slot:
-            # Slot runs may use a lookback buffer. Only skip messages already
-            # attached to an auto summary; manual/on-demand summaries should
-            # not prevent the scheduled slot from covering the same message.
-            sql += """
-                AND NOT EXISTS (
-                    SELECT 1
-                    FROM message_summary_links l
-                    JOIN daily_summaries ds ON ds.id = l.summary_id
-                    WHERE l.message_id = m.id
-                      AND ds.source = 'auto'
-                )
-            """
-        elif existing_row:
-            # Auto-fetch writes new rows with summary_id NULL. Once an auto
-            # summary saves, save_messages_for_summary links covered rows to
-            # that summary_id. Re-summarize only rows not yet covered by this
-            # auto row so append cycles do not duplicate the same window.
-            sql += """
-                AND NOT EXISTS (
-                    SELECT 1 FROM message_summary_links l
-                    WHERE l.message_id = m.id AND l.summary_id = ?
-                )
-            """
-            params.append(existing_row["id"])
-        sql += " ORDER BY m.date"
-        rows = conn.execute(sql, params).fetchall()
+        messages = _fetch_summary_messages(
+            conn, chat_id, since_iso, until_iso, topic_filter, summary_slot,
+            existing_row_id=existing_row["id"] if existing_row else None,
+        )
 
-    if not rows:
+    if not messages:
         return _ret(None, "skipped_no_messages")
     if recent_existing:
         logger.info(
             "auto-summarize: %s has %d unsummarized message(s) despite recent auto row; appending catch-up",
-            chat_name, len(rows),
+            chat_name, len(messages),
         )
 
-    messages = [{
-        "id": r["msg_id"],
-        "date": r["date"],
-        "from": r["sender_name"],
-        "username": r["sender_username"],
-        "sender_id": r["sender_id"],
-        "topic_id": r["topic_id"],
-        "text": r["text"] or "",
-        "media": r["media"] or "",
-    } for r in rows]
     metrics["message_count"] = len(messages)
 
     profile = get_profile(profile_name)
@@ -2985,6 +3235,11 @@ def summarize_chat_auto(chat_id, chat_name, hours=24, model=None,
             max_unparsed_items=AUTO_SUMMARIZE_WALLET_MAX_UNPARSED_ITEMS,
             transfer_alert_usd=AUTO_SUMMARIZE_WALLET_TRANSFER_ALERT_USD,
             max_transfer_alerts=AUTO_SUMMARIZE_WALLET_MAX_TRANSFER_ALERTS,
+            max_holding_wallets=AUTO_SUMMARIZE_WALLET_MAX_HOLDING_WALLETS,
+            max_tokens_per_holding_wallet=(
+                AUTO_SUMMARIZE_WALLET_MAX_TOKENS_PER_HOLDING_WALLET),
+            holding_char_budget=(
+                AUTO_SUMMARIZE_WALLET_HOLDINGS_CHAR_BUDGET or None),
         )
         if not agg_text or not agg_text.strip():
             return _ret(None, "skipped_no_messages")
@@ -3077,13 +3332,12 @@ def summarize_chat_auto(chat_id, chat_name, hours=24, model=None,
     # micro-transfers).
     if is_wallet_profile and len(msg_text) > AUTO_SUMMARIZE_WALLET_HARD_CAP:
         original_len = len(msg_text)
-        msg_text = msg_text[:AUTO_SUMMARIZE_WALLET_HARD_CAP] + (
-            f"\n\n…(原始 {original_len:,} 字符,已截斷至 "
-            f"{AUTO_SUMMARIZE_WALLET_HARD_CAP:,} 字以避免 CLI buffer 卡住)"
-        )
+        msg_text, trunc_note = _truncate_wallet_rollup(
+            msg_text, AUTO_SUMMARIZE_WALLET_HARD_CAP)
+        msg_text += f"\n\n…(原始 {original_len:,} 字符;{trunc_note})"
         logger.warning(
-            "auto-summarize: %s [%s] truncated %d → %d chars (hard cap)",
-            chat_name, profile_name, original_len, len(msg_text),
+            "auto-summarize: %s [%s] truncated %d → %d chars (wallet section-aware: %s)",
+            chat_name, profile_name, original_len, len(msg_text), trunc_note,
         )
 
     # Same safety net for group_chat. Rollup targets 70k but doesn't guarantee
@@ -3346,11 +3600,17 @@ def _bg_extract_summary_json(summary_id, profile_name, json_cfg, summary,
             count=count,
             date_str=date_str,
         )
+        # Structured copy-to-schema extraction on an already-written report —
+        # a Haiku-suitable task. Default to the post-hook model (Haiku) so this
+        # stops hitting the 300s CLI-hang timeout on Sonnet; a profile that
+        # genuinely needs Sonnet can override via json_cfg["model"]. The passed
+        # `model` (main summary model) stays as the final fallback.
+        json_model = json_cfg.get("model") or AUTO_SUMMARIZE_POSTHOOK_MODEL or model
         json_text, json_usage = ai_call(
-            json_prompt, json_cfg["system"], model,
+            json_prompt, json_cfg["system"], json_model,
             max_tokens=json_cfg.get("max_tokens", 3000),
         )
-        _log_cost(f"JSON 背景抽取({profile_name})", json_usage, model)
+        _log_cost(f"JSON 背景抽取({profile_name})", json_usage, json_model)
         json_text = (json_text or "").strip()
         if not json_text:
             return
