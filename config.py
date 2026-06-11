@@ -94,6 +94,20 @@ AUTO_SUMMARIZE_RUN_ON_START = (
     not in {"0", "false", "no", "off"}
 )
 
+# Cross-chat resonance digest: after each auto-summarize cycle, intersect the
+# entities across that slot's summaries (group talk × wallet flow × broadcast)
+# and synthesize one "本窗口要看的事" page, saved as chat_id='resonance'.
+# Costs at most one extra LLM call per slot — and only when the deterministic
+# intersection actually finds something (or a wallet report raised a 🚨 alert).
+RESONANCE_ENABLED = (
+    os.getenv("RESONANCE_ENABLED", "1").strip().lower()
+    not in {"0", "false", "no", "off"}
+)
+RESONANCE_MODEL = os.getenv("RESONANCE_MODEL", MODEL_SONNET)
+RESONANCE_MAX_TOKENS = int(os.getenv("RESONANCE_MAX_TOKENS", "2500"))
+# An entity must appear in at least this many distinct chats to count.
+RESONANCE_MIN_SOURCES = int(os.getenv("RESONANCE_MIN_SOURCES", "2"))
+
 
 def _parse_slot_times(raw):
     """Parse 'HH:MM,HH:MM,...' into a sorted list of (hour, minute) tuples

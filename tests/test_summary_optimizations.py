@@ -67,7 +67,10 @@ def test_combined_events_sentiment_parse(monkeypatch):
 
     assert ok is True
     assert len(events) == 1 and events[0]["title"] == "X 上線"
-    assert sentiment["score"] == 7 and sentiment["label"] == "看多"
+    # "看多" is not in the fixed label enum → demoted to phrase, canonical
+    # label derived from the score bucket (7 → 跟單活躍).
+    assert sentiment["score"] == 7 and sentiment["label"] == "跟單活躍"
+    assert sentiment["phrase"] == "看多"
     assert sentiment["chain_flow"] == "SOL"
     assert "risk_flag" not in sentiment          # "none" is dropped by normalizer
 

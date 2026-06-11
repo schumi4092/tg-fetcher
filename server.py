@@ -50,6 +50,7 @@ from config import (
     CLAUDE_API_KEY,
     HOST,
     PORT,
+    RESONANCE_ENABLED,
     STATIC_DIR,
     logger,
 )
@@ -57,6 +58,7 @@ from db import TAIPEI_TZ, get_db_ctx, init_db, save_messages_for_summary
 import ai
 import ai_backend
 import embeddings
+import resonance
 import telegram_service as tgs
 from telegram_service import is_logged_in, run_async
 
@@ -81,6 +83,22 @@ CORS(
     },
 )
 register_blueprints(app)
+
+
+@app.errorhandler(Exception)
+def _unhandled_api_error(exc):
+    """JSON 500 for unhandled route errors (Flask's default is an HTML page).
+
+    Routes with raw SQL (watchtower, coin_wallet, ...) deliberately don't
+    wrap every query in try/except — this is their shared backstop. HTTP
+    errors (404/405/...) pass through untouched.
+    """
+    from werkzeug.exceptions import HTTPException
+    if isinstance(exc, HTTPException):
+        return exc
+    logger.exception("unhandled error on %s %s", request.method, request.path)
+    return jsonify({"error": f"internal error: {exc.__class__.__name__}"}), 500
+
 
 _API_TOKEN_COOKIE = "tg_fetcher_api_token"
 _API_TOKEN_HEADER = "X-TG-Fetcher-Token"
@@ -425,7 +443,7 @@ def _run_auto_fetch_cycle(hours=None, cap_to_config=True, reason="scheduled"):
                     new_count, _total = save_messages_for_summary(
                         conn, messages, chat_id,
                         _auto_chat_display_name(result.get("chat_name") or chat_id, c),
-                        summary_id=None,
+                        summary_id=None, commit_every=500,
                     )
                     conn.commit()
                 total_archived += new_count
@@ -825,6 +843,21 @@ def _run_auto_summarize_cycle(chunks=None):
         counts["ok"], counts["skipped_existing"],
         counts["skipped_no_messages"], counts["failed"], elapsed,
     )
+
+    # Cross-chat resonance digest: only after a cycle that actually produced
+    # new summaries. One LLM call per (date, slot), and resonance.py itself
+    # skips when the deterministic intersection finds nothing.
+    if RESONANCE_ENABLED and counts["ok"]:
+        if chunks:
+            digest_targets = {(c[2], c[3]) for c in normalized_chunks}
+        else:
+            digest_targets = {(date.today().isoformat(), "")}
+        for digest_date, digest_slot in sorted(digest_targets):
+            try:
+                resonance.run_slot_digest(digest_date, digest_slot)
+            except Exception:
+                logger.exception("resonance: digest failed (%s slot=%s)",
+                                 digest_date, digest_slot)
 
 
 def _seconds_until_next_auto_summarize():
@@ -1250,7 +1283,12 @@ if __name__ == "__main__":
     print("=" * 60)
 
     init_db()
-    embeddings.ensure_embedding_norms()
+    # Norm backfill is pure catch-up work (WHERE norm IS NULL) — run it off
+    # the main thread so a large pending batch doesn't delay server startup.
+    threading.Thread(
+        target=embeddings.ensure_embedding_norms,
+        name="embedding-norms-backfill", daemon=True,
+    ).start()
 
     if CLAUDE_API_KEY:
         print("  🤖 Claude API 已設定")

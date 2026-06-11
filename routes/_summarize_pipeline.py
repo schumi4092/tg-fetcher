@@ -195,6 +195,7 @@ class SummarizePipeline:
         if self.profile["needs_history"]:
             fmt_kwargs["history_context"] = ai.build_history_context(self.chat_id, days=7)
             fmt_kwargs["date_str"] = self.summary_date
+            fmt_kwargs["prev_checklist"] = ai.build_prev_checklist(self.chat_id)
 
         self.prompt = self.profile["template"].format(**fmt_kwargs)
 
