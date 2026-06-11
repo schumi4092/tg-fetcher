@@ -13,6 +13,7 @@ from config import (
     MODEL_SONNET,
     logger,
 )
+from addresses import normalize_address
 from db import TAIPEI_TZ, get_db_ctx, search_coin, to_taipei_str
 import ai
 import ai_backend
@@ -23,6 +24,7 @@ from routes._ai_stream import stream_ai_events
 from routes.coin_wallet import (
     find_wallet_holders_for_ca,
     normalize_holder_ca as _normalize_holder_ca,
+    verify_holders_onchain,
 )
 from routes._entities import (
     CA_SOL_BLOCKLIST,
@@ -64,6 +66,19 @@ def api_coin_holders():
         return jsonify({"error": "請輸入 EVM / Solana CA"}), 400
     days = request.args.get("days", default=180, type=int)
     return jsonify(find_wallet_holders_for_ca(ca, days=days))
+
+
+@bp.route("/api/coin/holders/verify", methods=["POST"])
+def api_coin_holders_verify():
+    """On-demand on-chain reconcile of TG-inferred holders (gmgn-cli)."""
+    data = get_json_body()
+    wallets = data.get("wallets") or []
+    if not isinstance(wallets, list):
+        return jsonify({"error": "wallets 必須是地址陣列"}), 400
+    payload, status = verify_holders_onchain(
+        data.get("ca"), data.get("chain"), wallets,
+    )
+    return jsonify(payload), status
 
 
 @bp.route("/api/coin/synthesis", methods=["POST"])
@@ -137,10 +152,11 @@ def _coin_profile_payload(data):
 
 def _find_profile_by_exact_ca(conn, ca):
     """Return the most recently updated profile with this exact CA, if any."""
-    ca = (ca or "").strip()
+    ca = normalize_address(ca)
     if not ca:
         return None
-    where = "LOWER(ca) = LOWER(?)" if ca.lower().startswith("0x") else "ca = ?"
+    # Stored profile CAs may carry EIP-55 checksum casing — compare lowered.
+    where = "LOWER(ca) = ?" if ca.startswith("0x") else "ca = ?"
     row = conn.execute(
         f"""
         SELECT * FROM coin_profiles

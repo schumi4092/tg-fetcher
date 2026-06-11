@@ -654,7 +654,27 @@ function CopyWalletAddress({ address }) {
   );
 }
 
-function HolderRows({ title, rows, tone, onOpenDay }) {
+function HolderVerifyBadge({ verifyMap, addr }) {
+  const v = verifyMap && addr ? verifyMap[String(addr).toLowerCase()] : null;
+  if (!v) return null;
+  if (v.onchain === "confirmed") {
+    return (
+      <span className="holder-verify ok" title={`鏈上餘額 ${v.balance} · uPnL ${fmtHolderUsd(v.unrealized_profit)}`}>
+        ✓ 鏈上 {fmtHolderUsd(v.usd_value)}
+      </span>
+    );
+  }
+  if (v.onchain === "gone") {
+    return (
+      <span className="holder-verify gone" title="鏈上已無此 token(疑似燒幣 / 靜默轉出,TG 沒拍到)">
+        ⚠ 鏈上已無
+      </span>
+    );
+  }
+  return <span className="holder-verify err" title={v.error || ""}>鏈上查詢失敗</span>;
+}
+
+function HolderRows({ title, rows, tone, onOpenDay, verifyMap }) {
   if (!rows || rows.length === 0) return null;
   return (
     <div className="holder-section">
@@ -667,10 +687,14 @@ function HolderRows({ title, rows, tone, onOpenDay }) {
             <div className="holder-name-wrap">
               <div className="holder-name">{w.wallet_name || "Unknown wallet"}</div>
               <CopyWalletAddress address={w.wallet_addr} />
+              <HolderVerifyBadge verifyMap={verifyMap} addr={w.wallet_addr} />
             </div>
-            <div className={cls("holder-latest", String(w.last_action || "").toLowerCase())}>
+            <div
+              className={cls("holder-latest", String(w.last_action || "").toLowerCase())}
+              title="持有狀態來自 Ray Orange 最後一則訊息的快照;之後的燒幣/靜默轉出 TG 看不到"
+            >
               {w.last_action || "?"}
-              <span>{w.last_time || compactDateTime(w.last_seen)}</span>
+              <span>TG快照 {w.last_time || compactDateTime(w.last_seen)}</span>
             </div>
           </div>
 
@@ -771,10 +795,48 @@ function HolderBucketTabs({ data, onOpenDay, compact = false }) {
 
   const defaultTab = groups.find(g => g.count > 0)?.id || "holding";
   const [active, setActive] = useState(defaultTab);
+  const [verify, setVerify] = useState({ status: "idle", map: null, error: "" });
 
   useEffect(() => {
     setActive(defaultTab);
+    setVerify({ status: "idle", map: null, error: "" });
   }, [data?.ca, defaultTab]);
+
+  const holdingAddrs = (data?.holders || []).map(w => w.wallet_addr).filter(Boolean);
+  const runVerify = async () => {
+    if (verify.status === "running" || !holdingAddrs.length) return;
+    setVerify({ status: "running", map: null, error: "" });
+    try {
+      const r = await apiFetch("/api/coin/holders/verify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          ca: data?.ca, chain: data?.chain,
+          wallets: holdingAddrs.slice(0, 10),
+        }),
+      });
+      const j = await r.json();
+      if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
+      setVerify({ status: "done", map: j.results || {}, error: "" });
+    } catch (e) {
+      setVerify({ status: "error", map: null, error: String(e.message || e) });
+    }
+  };
+
+  let verifyLabel = "鏈上校驗";
+  if (verify.status === "running") verifyLabel = "鏈上校驗中…";
+  else if (verify.status === "error") verifyLabel = "校驗失敗,重試";
+  else if (verify.status === "done" && verify.map) {
+    const verdicts = Object.values(verify.map);
+    const ok = verdicts.filter(v => v.onchain === "confirmed").length;
+    const gone = verdicts.filter(v => v.onchain === "gone").length;
+    verifyLabel = (
+      <>
+        <span className="v-ok">{ok} 在鏈上</span>
+        <span className={cls("v-gone", !gone && "zero")}>{gone} 已無</span>
+      </>
+    );
+  }
 
   const group = groups.find(g => g.id === active) || groups[0];
   const rows = compact && group.id !== "holding" ? group.rows.slice(0, 5) : group.rows;
@@ -793,13 +855,27 @@ function HolderBucketTabs({ data, onOpenDay, compact = false }) {
             <strong>{g.count}</strong>
           </button>
         ))}
+        {holdingAddrs.length > 0 && (
+          <button
+            className={cls("holder-verify-btn", verify.status)}
+            onClick={runVerify}
+            disabled={verify.status === "running"}
+            title="用 gmgn-cli 對「持有中」前 10 個錢包做鏈上餘額對帳 — TG 快照看不到燒幣/靜默轉出"
+          >
+            {verifyLabel}
+          </button>
+        )}
       </div>
+      {verify.status === "error" && (
+        <div className="holder-verify-error">{verify.error}</div>
+      )}
       {rows.length ? (
         <HolderRows
           title={group.title}
           rows={rows}
           tone={group.tone}
           onOpenDay={onOpenDay}
+          verifyMap={verify.map}
         />
       ) : (
         <div className="holders-none">{group.empty}</div>

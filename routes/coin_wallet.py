@@ -1,8 +1,10 @@
 """Wallet-holder inference helpers for coin routes."""
 
+import time
 from collections import defaultdict
 
-from db import get_db_ctx, to_taipei_str
+from addresses import normalize_address
+from db import get_db_ctx, query_wallet_log_messages, to_taipei_str
 from routes._entities import CA_SOL_BLOCKLIST, RE_CA_EVM, RE_CA_SOL
 import wallet_aggregator
 
@@ -13,7 +15,7 @@ def normalize_holder_ca(value):
     if not raw:
         return None
     if RE_CA_EVM.fullmatch(raw):
-        return raw.lower()
+        return normalize_address(raw)
     if RE_CA_SOL.fullmatch(raw) and raw not in CA_SOL_BLOCKLIST:
         return raw
     return None
@@ -75,6 +77,73 @@ def _holder_event_payload(ev):
     }
 
 
+def verify_holders_onchain(ca, chain, wallet_addrs, max_wallets=10):
+    """On-demand gmgn-cli reconcile for the coin-page holder view.
+
+    The TG-derived "holding" status is only as fresh as the tracker bot's last
+    snapshot — burns and silent transfers never get a message, so a wallet
+    can look held forever after it actually emptied (observed in the wild:
+    a wallet burned its remainder right after a partial sell and stayed
+    "holding" for days). This checks each wallet's real on-chain balance
+    for `ca`.
+
+    Returns (payload, http_status). Per-wallet verdicts keyed by normalized
+    address: onchain = "confirmed" (with usd/balance/uPnL) | "gone" | "error".
+    Note: a token below the wallet's top-50 holdings by USD is reported
+    "gone" — at that rank it is dust either way.
+    """
+    import gmgn_client  # local import: keep module import-safe if CLI absent
+    from config import GMGN_RECONCILE_TIMEOUT_SECS, GMGN_RECONCILE_PAUSE_SECS
+
+    ca_norm = normalize_holder_ca(ca)
+    if not ca_norm:
+        return {"error": "CA 格式無效"}, 400
+    if not gmgn_client.available():
+        return {"error": "gmgn-cli 不可用(npm i -g gmgn-cli 或設 GMGN_CLI_PATH)"}, 503
+    code = gmgn_client.to_chain_code(chain)
+    if not code:
+        return {"error": f"不支援的鏈:{chain or '?'}"}, 400
+
+    addrs = []
+    seen = set()
+    for a in wallet_addrs or []:
+        key = normalize_address(a)
+        if key and key not in seen:
+            seen.add(key)
+            addrs.append(key)
+    requested = len(addrs)
+    addrs = addrs[:max_wallets]
+
+    results = {}
+    for i, addr in enumerate(addrs):
+        if i:
+            time.sleep(GMGN_RECONCILE_PAUSE_SECS)
+        try:
+            onchain = gmgn_client.fetch_holdings(
+                code, addr, limit=50, timeout=GMGN_RECONCILE_TIMEOUT_SECS)
+        except Exception as exc:
+            results[addr] = {"onchain": "error", "error": str(exc)[:200]}
+            continue
+        match = next((h for h in onchain if h["ca"] == ca_norm), None)
+        if match and (match["balance"] > 0 or match["usd_value"] > 0):
+            results[addr] = {
+                "onchain": "confirmed",
+                "usd_value": match["usd_value"],
+                "balance": match["balance"],
+                "unrealized_profit": match["unrealized_profit"],
+            }
+        else:
+            results[addr] = {"onchain": "gone"}
+
+    return {
+        "ca": ca_norm,
+        "chain_code": code,
+        "results": results,
+        "checked": len(addrs),
+        "requested": requested,
+    }, 200
+
+
 def find_wallet_holders_for_ca(ca, days=180, limit=2500):
     """Infer current holders from archived wallet_log messages."""
     ca = normalize_holder_ca(ca)
@@ -101,22 +170,12 @@ def find_wallet_holders_for_ca(ca, days=180, limit=2500):
         limit = 2500
     limit = max(100, min(limit, 10000))
 
-    text_expr = "lower(m.text)" if ca.startswith("0x") else "m.text"
-    like = f"%{ca.lower() if ca.startswith('0x') else ca}%"
-    params = [f"-{days} days", like, limit]
     with get_db_ctx() as conn:
-        rows = conn.execute(f"""
-            SELECT m.id, m.date, m.chat_id, m.chat_name, m.sender_name, m.text,
-                   COALESCE(cc.prompt_profile, '') AS prompt_profile
-            FROM messages m
-            LEFT JOIN chat_category_map map ON map.chat_id = m.chat_id
-            LEFT JOIN chat_categories cc ON cc.id = map.category_id
-            WHERE COALESCE(cc.prompt_profile, '') IN ('wallet_log', 'wallet_log_priority')
-              AND m.date >= datetime('now', 'localtime', ?)
-              AND {text_expr} LIKE ?
-            ORDER BY m.date DESC
-            LIMIT ?
-        """, params).fetchall()
+        rows = query_wallet_log_messages(
+            conn, days=days, limit=limit, ca=ca,
+            columns=("m.id, m.date, m.chat_id, m.chat_name, m.sender_name, m.text, "
+                     "COALESCE(cc.prompt_profile, '') AS prompt_profile"),
+        )
 
     by_wallet = defaultdict(list)
     token_symbol = ""
@@ -129,9 +188,7 @@ def find_wallet_holders_for_ca(ca, days=180, limit=2500):
         if ev is None:
             continue
         parsed_events += 1
-        ev_ca = ev.token_ca or ""
-        ev_ca_cmp = ev_ca.lower() if ev_ca.startswith("0x") else ev_ca
-        if ev_ca_cmp != ca:
+        if normalize_address(ev.token_ca) != ca:
             continue
         ev.source_message_id = row["id"]
         ev.source_chat_name = row["chat_name"] or ""
