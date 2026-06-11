@@ -28,7 +28,7 @@ from datetime import datetime
 
 import wallet_aggregator as wa
 from wallet_aggregator import HOLDING, EXITED
-from db import get_db_ctx
+from db import get_db_ctx, query_wallet_log_messages
 from config import (
     HOLDINGS_LOOKBACK_DAYS,
     HOLDINGS_MAX_SCAN_ROWS,
@@ -62,20 +62,9 @@ def _scan_archive_records(
     last `days`, parses them, and reconciles each (wallet, token) to its latest
     Holds snapshot. If `wallet_addrs` is given, keeps only those wallets.
     """
-    placeholders = ",".join("?" for _ in profiles)
-    params = [*profiles, f"-{days} days", max_rows]
     try:
         with get_db_ctx() as conn:
-            rows = conn.execute(f"""
-                SELECT m.id, m.date, m.text
-                FROM messages m
-                LEFT JOIN chat_category_map map ON map.chat_id = m.chat_id
-                LEFT JOIN chat_categories cc ON cc.id = map.category_id
-                WHERE COALESCE(cc.prompt_profile, '') IN ({placeholders})
-                  AND m.date >= datetime('now', 'localtime', ?)
-                ORDER BY m.date DESC
-                LIMIT ?
-            """, params).fetchall()
+            rows = query_wallet_log_messages(conn, days=days, limit=max_rows, profiles=profiles)
     except Exception as exc:  # pragma: no cover - defensive
         logger.warning("holdings: archive scan failed: %r", exc)
         return [], {"scanned_rows": 0, "parsed_events": 0}

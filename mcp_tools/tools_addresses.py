@@ -13,6 +13,7 @@ from ._fmt import wrap
 from .tools_authors import _resolve_to_id
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from addresses import normalize_address  # noqa: E402
 from db import extract_cas  # noqa: E402
 
 _EVM_RE = re.compile(r"0x[a-fA-F0-9]{40}")
@@ -92,8 +93,8 @@ def tg_extract_addresses(
         # also catch any other base58 / hex strings that look address-shaped
         # but aren't picked by extract_cas (rare; mostly equal)
         for m in _EVM_RE.findall(text):
-            if m.lower() not in cas:
-                cas.append(m.lower())
+            if normalize_address(m) not in cas:
+                cas.append(normalize_address(m))
         for m in _SOL_RE.findall(text):
             if m not in cas and any(c.isdigit() for c in m):
                 cas.append(m)

@@ -30,6 +30,7 @@ from ._fmt import wrap
 from .tools_authors import _resolve_to_id
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from addresses import normalize_address  # noqa: E402
 from db import extract_cas  # noqa: E402
 
 
@@ -133,7 +134,7 @@ def tg_match_wallet_for_author(
         # User-supplied CAs: find any message by this sender that mentions
         # each CA, use the latest msg_ts as the window anchor.
         for ca in cas:
-            ca_norm = ca.lower() if ca.startswith("0x") else ca
+            ca_norm = normalize_address(ca)
             row = conn.execute(
                 """
                 SELECT date, text FROM messages

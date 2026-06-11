@@ -16,6 +16,8 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
+from addresses import normalize_address
+
 
 # ---------------------------------------------------------------------------
 # Regex — match Ray Orange's markdown layout. See sample messages for format:
@@ -180,7 +182,7 @@ def parse_message(msg: dict) -> WalletEvent | None:
         action=action,
         chain=chain,
         wallet_name=wm.group("name").strip(),
-        wallet_addr=wm.group("addr").lower() if wm.group("addr").startswith("0x") else wm.group("addr"),
+        wallet_addr=normalize_address(wm.group("addr")),
         token_symbol=header_symbol,
         is_first_buy=is_first_buy,
     )
@@ -194,7 +196,7 @@ def parse_message(msg: dict) -> WalletEvent | None:
     # Ray Orange puts the subject CA on its own line at the bottom.
     ca_matches = _CA_TAIL_RE.findall(text)
     if ca_matches:
-        ev.token_ca = ca_matches[-1].lower()
+        ev.token_ca = normalize_address(ca_matches[-1])
     elif chain == "SOLANA":
         sol_matches = _SOL_CA_RE.findall(text)
         if sol_matches:
@@ -212,8 +214,7 @@ def parse_message(msg: dict) -> WalletEvent | None:
         tm = _TRANSFER_COUNTERPARTY_RE.search(text)
         if tm:
             ev.transfer_from_name = tm.group("from_name")
-            from_addr = tm.group("from_addr")
-            ev.transfer_from_addr = from_addr.lower() if from_addr.startswith("0x") else from_addr
+            ev.transfer_from_addr = normalize_address(tm.group("from_addr"))
             ev.transfer_direction = "IN"
     # APPROVE has no USD — leave 0.
 

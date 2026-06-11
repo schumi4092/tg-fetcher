@@ -888,7 +888,7 @@ def memory_archive():
 
     with get_db_ctx() as conn:
         new_count, total = save_messages_for_summary(
-            conn, messages, chat_id, chat_name, summary_id=None
+            conn, messages, chat_id, chat_name, summary_id=None, commit_every=500
         )
         conn.commit()
 

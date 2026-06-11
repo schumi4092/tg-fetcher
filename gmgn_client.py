@@ -18,6 +18,8 @@ import os
 import shutil
 import subprocess
 
+from addresses import normalize_address
+
 logger = logging.getLogger(__name__)
 
 _GMGN_BIN = (
@@ -130,9 +132,7 @@ def normalize_holding(item: dict) -> dict:
     response, and EVM addresses are lower-cased to match the TG-derived keys.
     """
     token = item.get("token") or {}
-    ca = (token.get("token_address") or token.get("address") or "")
-    if ca.startswith("0x"):
-        ca = ca.lower()
+    ca = normalize_address(token.get("token_address") or token.get("address") or "")
     return {
         "ca": ca,
         "symbol": token.get("symbol") or "",

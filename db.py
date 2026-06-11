@@ -8,6 +8,7 @@ import sqlite3
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta, timezone
 
+from addresses import normalize_address
 from config import DB_PATH, logger
 
 
@@ -42,9 +43,11 @@ def to_taipei_str(value, fmt="%Y-%m-%d %H:%M"):
 def _connect_db():
     conn = sqlite3.connect(DB_PATH, timeout=30)
     conn.execute("PRAGMA foreign_keys = ON")
-    # 5s busy_timeout: short SQLite reader/writer waits don't immediately raise
-    # OperationalError; long enough that genuinely-stuck callers still surface.
-    conn.execute("PRAGMA busy_timeout = 5000")
+    # 30s busy_timeout: a bulk auto-fetch insert can hold the write lock for
+    # tens of seconds, and 5s was short enough that a colliding auto-summarize
+    # or request thread hit "database is locked". Genuinely-stuck callers
+    # still surface — just on the same horizon as the connect timeout above.
+    conn.execute("PRAGMA busy_timeout = 30000")
     # synchronous=NORMAL is the recommended pairing with WAL: durable on
     # process crash, only loses last txn on full power loss. Big speedup
     # on the per-message inserts done by save_messages_for_summary.
@@ -250,6 +253,7 @@ def init_db():
             chat_name TEXT,
             score REAL NOT NULL,
             label TEXT,
+            phrase TEXT,
             chain_flow TEXT,
             meta_shift TEXT,
             risk_flag TEXT,
@@ -262,7 +266,7 @@ def init_db():
 
     # Migration: add structural-signal columns to older sentiment_scores tables.
     sent_cols = {row[1] for row in c.execute("PRAGMA table_info(sentiment_scores)")}
-    for col in ("chain_flow", "meta_shift", "risk_flag"):
+    for col in ("chain_flow", "meta_shift", "risk_flag", "phrase"):
         if col not in sent_cols:
             c.execute(f"ALTER TABLE sentiment_scores ADD COLUMN {col} TEXT")
 
@@ -910,9 +914,16 @@ def build_fts_query(text, joiner=" ", min_len=1):
 # Message archiving (populated by summarize + archive endpoints)
 # ---------------------------------------------------------------------------
 
-def save_messages_for_summary(conn, messages, chat_id, chat_name, summary_id=None):
+def save_messages_for_summary(conn, messages, chat_id, chat_name, summary_id=None,
+                              commit_every=None):
     """Idempotent insert into messages; re-syncs summary_id + text on conflict.
-    Returns (new_count, total_attempted)."""
+    Returns (new_count, total_attempted).
+
+    `commit_every=N` commits every N rows so a large archive batch doesn't
+    hold the SQLite write lock for the whole loop. Only safe when the caller
+    doesn't need the batch to be atomic with its own pending writes — the
+    bulk archive paths (auto-fetch, /api/memory/archive) qualify because the
+    insert itself is idempotent and they commit immediately after anyway."""
     new_count = 0
     total = 0
     chat_id_str = str(chat_id)
@@ -963,7 +974,49 @@ def save_messages_for_summary(conn, messages, chat_id, chat_name, summary_id=Non
                     )
         except Exception as e:
             logger.warning("insert message failed (chat=%s msg=%s): %s", chat_id, msg_id, e)
+        if commit_every and total % commit_every == 0:
+            conn.commit()
     return new_count, total
+
+
+# ---------------------------------------------------------------------------
+# Wallet-log message lookup (shared by holdings scan + coin holder pages)
+# ---------------------------------------------------------------------------
+
+WALLET_LOG_PROFILES = ("wallet_log", "wallet_log_priority")
+
+
+def query_wallet_log_messages(conn, *, days, limit, profiles=WALLET_LOG_PROFILES,
+                              ca=None, columns="m.id, m.date, m.text"):
+    """Newest wallet-log messages, joined to their prompt-profile categories.
+
+    The chat_category_map join + prompt_profile filter must stay identical
+    between the holdings archive scan and the coin-page holder lookup — this
+    is the single home for it. `ca` adds a text LIKE filter; EVM CAs match
+    case-insensitively (lower(m.text)) since archived text may be checksummed.
+    """
+    where = [
+        "COALESCE(cc.prompt_profile, '') IN ({})".format(",".join("?" for _ in profiles)),
+        "m.date >= datetime('now', 'localtime', ?)",
+    ]
+    params = [*profiles, f"-{days} days"]
+    ca = normalize_address(ca)
+    if ca:
+        if ca.startswith("0x"):
+            where.append("lower(m.text) LIKE ?")
+        else:
+            where.append("m.text LIKE ?")
+        params.append(f"%{ca}%")
+    params.append(limit)
+    return conn.execute(f"""
+        SELECT {columns}
+        FROM messages m
+        LEFT JOIN chat_category_map map ON map.chat_id = m.chat_id
+        LEFT JOIN chat_categories cc ON cc.id = map.category_id
+        WHERE {" AND ".join(where)}
+        ORDER BY m.date DESC
+        LIMIT ?
+    """, params).fetchall()
 
 
 # ---------------------------------------------------------------------------
